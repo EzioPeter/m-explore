@@ -106,6 +106,8 @@ private:
   // parameters
   double planner_frequency_;
   double potential_scale_, orientation_scale_, gain_scale_;
+  double goal_blacklist_radius_;
+  double min_goal_distance_;
   ros::Duration progress_timeout_;
   bool visualize_;
 };

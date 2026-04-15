@@ -68,6 +68,8 @@ Explore::Explore()
   private_nh_.param("orientation_scale", orientation_scale_, 0.0);
   private_nh_.param("gain_scale", gain_scale_, 1.0);
   private_nh_.param("min_frontier_size", min_frontier_size, 0.5);
+  private_nh_.param("goal_blacklist_radius", goal_blacklist_radius_, 0.25);
+  private_nh_.param("min_goal_distance", min_goal_distance_, 0.0);
 
   search_ = frontier_exploration::FrontierSearch(costmap_client_.getCostmap(),
                                                  potential_scale_, gain_scale_,
@@ -198,11 +200,11 @@ void Explore::makePlan()
   }
 
   // find non blacklisted frontier
-  auto frontier =
-      std::find_if_not(frontiers.begin(), frontiers.end(),
-                       [this](const frontier_exploration::Frontier& f) {
-                         return goalOnBlacklist(f.centroid);
-                       });
+  auto frontier = std::find_if(frontiers.begin(), frontiers.end(),
+                               [this](const frontier_exploration::Frontier& f) {
+                                 return !goalOnBlacklist(f.centroid) &&
+                                        f.min_distance >= min_goal_distance_;
+                               });
   if (frontier == frontiers.end()) {
     stop();
     return;
@@ -246,16 +248,12 @@ void Explore::makePlan()
 
 bool Explore::goalOnBlacklist(const geometry_msgs::Point& goal)
 {
-  constexpr static size_t tolerace = 5;
-  costmap_2d::Costmap2D* costmap2d = costmap_client_.getCostmap();
-
   // check if a goal is on the blacklist for goals that we're pursuing
   for (auto& frontier_goal : frontier_blacklist_) {
     double x_diff = fabs(goal.x - frontier_goal.x);
     double y_diff = fabs(goal.y - frontier_goal.y);
 
-    if (x_diff < tolerace * costmap2d->getResolution() &&
-        y_diff < tolerace * costmap2d->getResolution())
+    if (x_diff < goal_blacklist_radius_ && y_diff < goal_blacklist_radius_)
       return true;
   }
   return false;
