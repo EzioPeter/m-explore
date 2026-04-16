@@ -1,6 +1,10 @@
 #include <explore/frontier_search.h>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <mutex>
+#include <queue>
 
 #include <costmap_2d/cost_values.h>
 #include <costmap_2d/costmap_2d.h>
@@ -102,13 +106,15 @@ Frontier FrontierSearch::buildNewFrontier(unsigned int initial_cell,
   Frontier output;
   output.centroid.x = 0;
   output.centroid.y = 0;
-  output.size = 1;
+  output.size = 0;
   output.min_distance = std::numeric_limits<double>::infinity();
 
   // record initial contact point for frontier
   unsigned int ix, iy;
   costmap_->indexToCells(initial_cell, ix, iy);
   costmap_->mapToWorld(ix, iy, output.initial.x, output.initial.y);
+  output.middle = output.initial;
+  output.travel_point = output.initial;
 
   // push initial gridcell onto queue
   std::queue<unsigned int> bfs;
@@ -120,6 +126,56 @@ Frontier FrontierSearch::buildNewFrontier(unsigned int initial_cell,
   costmap_->indexToCells(reference, rx, ry);
   costmap_->mapToWorld(rx, ry, reference_x, reference_y);
 
+  double closest_frontier_distance = std::numeric_limits<double>::infinity();
+  double best_travel_distance = std::numeric_limits<double>::infinity();
+
+  auto updateTravelPoint = [&](unsigned int frontier_cell) {
+    for (unsigned int free_nbr : nhood4(frontier_cell, *costmap_)) {
+      if (map_[free_nbr] != FREE_SPACE) {
+        continue;
+      }
+
+      unsigned int mx, my;
+      double wx, wy;
+      costmap_->indexToCells(free_nbr, mx, my);
+      costmap_->mapToWorld(mx, my, wx, wy);
+
+      double distance = std::hypot(reference_x - wx, reference_y - wy);
+      if (distance < best_travel_distance) {
+        best_travel_distance = distance;
+        output.travel_point.x = wx;
+        output.travel_point.y = wy;
+      }
+    }
+  };
+
+  auto addFrontierCell = [&](unsigned int cell) {
+    unsigned int mx, my;
+    double wx, wy;
+    costmap_->indexToCells(cell, mx, my);
+    costmap_->mapToWorld(mx, my, wx, wy);
+
+    geometry_msgs::Point point;
+    point.x = wx;
+    point.y = wy;
+    output.points.push_back(point);
+
+    output.size++;
+    output.centroid.x += wx;
+    output.centroid.y += wy;
+
+    double frontier_distance = std::hypot(reference_x - wx, reference_y - wy);
+    if (frontier_distance < closest_frontier_distance) {
+      closest_frontier_distance = frontier_distance;
+      output.middle.x = wx;
+      output.middle.y = wy;
+    }
+
+    updateTravelPoint(cell);
+  };
+
+  addFrontierCell(initial_cell);
+
   while (!bfs.empty()) {
     unsigned int idx = bfs.front();
     bfs.pop();
@@ -130,32 +186,7 @@ Frontier FrontierSearch::buildNewFrontier(unsigned int initial_cell,
       if (isNewFrontierCell(nbr, frontier_flag)) {
         // mark cell as frontier
         frontier_flag[nbr] = true;
-        unsigned int mx, my;
-        double wx, wy;
-        costmap_->indexToCells(nbr, mx, my);
-        costmap_->mapToWorld(mx, my, wx, wy);
-
-        geometry_msgs::Point point;
-        point.x = wx;
-        point.y = wy;
-        output.points.push_back(point);
-
-        // update frontier size
-        output.size++;
-
-        // update centroid of frontier
-        output.centroid.x += wx;
-        output.centroid.y += wy;
-
-        // determine frontier's distance from robot, going by closest gridcell
-        // to robot
-        double distance = sqrt(pow((double(reference_x) - double(wx)), 2.0) +
-                               pow((double(reference_y) - double(wy)), 2.0));
-        if (distance < output.min_distance) {
-          output.min_distance = distance;
-          output.middle.x = wx;
-          output.middle.y = wy;
-        }
+        addFrontierCell(nbr);
 
         // add to queue for breadth first search
         bfs.push(nbr);
@@ -166,6 +197,12 @@ Frontier FrontierSearch::buildNewFrontier(unsigned int initial_cell,
   // average out frontier centroid
   output.centroid.x /= output.size;
   output.centroid.y /= output.size;
+  if (std::isfinite(best_travel_distance)) {
+    output.min_distance = best_travel_distance;
+  } else {
+    output.travel_point = output.middle;
+    output.min_distance = closest_frontier_distance;
+  }
   return output;
 }
 

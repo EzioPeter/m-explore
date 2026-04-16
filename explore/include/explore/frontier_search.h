@@ -1,7 +1,11 @@
 #ifndef FRONTIER_SEARCH_H_
 #define FRONTIER_SEARCH_H_
 
+#include <cstdint>
+#include <vector>
+
 #include <costmap_2d/costmap_2d.h>
+#include <geometry_msgs/Point.h>
 
 namespace frontier_exploration
 {
@@ -16,6 +20,7 @@ struct Frontier {
   geometry_msgs::Point initial;
   geometry_msgs::Point centroid;
   geometry_msgs::Point middle;
+  geometry_msgs::Point travel_point;
   std::vector<geometry_msgs::Point> points;
 };
 

@@ -85,6 +85,9 @@ private:
 
   bool goalOnBlacklist(const geometry_msgs::Point& goal);
 
+  unsigned int countUnknownCells();
+  bool mapProgressStalled(const ros::Time& now);
+
   ros::NodeHandle private_nh_;
   ros::NodeHandle relative_nh_;
   ros::Publisher marker_array_publisher_;
@@ -101,7 +104,11 @@ private:
   geometry_msgs::Point prev_goal_;
   double prev_distance_;
   ros::Time last_progress_;
+  ros::Time last_map_progress_;
+  unsigned int last_unknown_cells_;
+  bool have_map_progress_baseline_;
   size_t last_markers_count_;
+  bool goal_active_;
 
   // parameters
   double planner_frequency_;
@@ -109,6 +116,8 @@ private:
   double goal_blacklist_radius_;
   double min_goal_distance_;
   ros::Duration progress_timeout_;
+  ros::Duration map_progress_timeout_;
+  unsigned int map_progress_min_delta_;
   bool visualize_;
 };
 }
