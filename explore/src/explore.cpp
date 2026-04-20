@@ -37,7 +37,11 @@
 
 #include <explore/explore.h>
 
+#include <algorithm>
+#include <cmath>
 #include <thread>
+
+#include <costmap_2d/cost_values.h>
 
 inline static bool operator==(const geometry_msgs::Point& one,
                               const geometry_msgs::Point& two)
@@ -48,6 +52,12 @@ inline static bool operator==(const geometry_msgs::Point& one,
   return dist < 0.01;
 }
 
+inline static double pointDistance(const geometry_msgs::Point& one,
+                                   const geometry_msgs::Point& two)
+{
+  return std::hypot(one.x - two.x, one.y - two.y);
+}
+
 namespace explore
 {
 Explore::Explore()
@@ -56,22 +66,45 @@ Explore::Explore()
   , costmap_client_(private_nh_, relative_nh_, &tf_listener_)
   , move_base_client_("move_base")
   , prev_distance_(0)
+  , last_unknown_cells_(0)
+  , have_map_progress_baseline_(false)
   , last_markers_count_(0)
+  , goal_active_(false)
 {
   double timeout;
+  double map_progress_timeout;
+  int map_progress_min_delta;
   double min_frontier_size;
+  double travel_point_min_offset;
+  double travel_point_max_offset;
+  double travel_point_clearance;
   private_nh_.param("planner_frequency", planner_frequency_, 1.0);
   private_nh_.param("progress_timeout", timeout, 30.0);
   progress_timeout_ = ros::Duration(timeout);
+  private_nh_.param("map_progress_timeout", map_progress_timeout, 24.0);
+  map_progress_timeout_ = ros::Duration(map_progress_timeout);
+  private_nh_.param("map_progress_min_delta", map_progress_min_delta, 30);
+  map_progress_min_delta_ = std::max(1, map_progress_min_delta);
   private_nh_.param("visualize", visualize_, false);
   private_nh_.param("potential_scale", potential_scale_, 1e-3);
   private_nh_.param("orientation_scale", orientation_scale_, 0.0);
   private_nh_.param("gain_scale", gain_scale_, 1.0);
   private_nh_.param("min_frontier_size", min_frontier_size, 0.5);
+  private_nh_.param("goal_blacklist_radius", goal_blacklist_radius_, 0.25);
+  private_nh_.param("goal_aliasing_radius", goal_aliasing_radius_, 0.9);
+  private_nh_.param("min_goal_distance", min_goal_distance_, 0.0);
+  private_nh_.param("travel_point_min_offset", travel_point_min_offset, 0.45);
+  private_nh_.param("travel_point_max_offset", travel_point_max_offset, 1.10);
+  private_nh_.param("travel_point_clearance", travel_point_clearance, 0.25);
+  private_nh_.param("external_pause_param", external_pause_param_,
+                    std::string("/explore/suspend_until"));
 
   search_ = frontier_exploration::FrontierSearch(costmap_client_.getCostmap(),
                                                  potential_scale_, gain_scale_,
-                                                 min_frontier_size);
+                                                 min_frontier_size,
+                                                 travel_point_min_offset,
+                                                 travel_point_max_offset,
+                                                 travel_point_clearance);
 
   if (visualize_) {
     marker_array_publisher_ =
@@ -126,11 +159,9 @@ void Explore::visualizeFrontiers(
   m.color.g = 0;
   m.color.b = 255;
   m.color.a = 255;
-  // lives forever
   m.lifetime = ros::Duration(0);
   m.frame_locked = true;
 
-  // weighted frontiers are always sorted
   double min_cost = frontiers.empty() ? 0. : frontiers.front().cost;
 
   m.action = visualization_msgs::Marker::ADD;
@@ -139,11 +170,11 @@ void Explore::visualizeFrontiers(
     m.type = visualization_msgs::Marker::POINTS;
     m.id = int(id);
     m.pose.position = {};
-    m.scale.x = 0.1;
-    m.scale.y = 0.1;
-    m.scale.z = 0.1;
+    m.scale.x = 0.18;
+    m.scale.y = 0.18;
+    m.scale.z = 0.18;
     m.points = frontier.points;
-    if (goalOnBlacklist(frontier.centroid)) {
+    if (goalOnBlacklist(frontier.travel_point)) {
       m.color = red;
     } else {
       m.color = blue;
@@ -152,8 +183,7 @@ void Explore::visualizeFrontiers(
     ++id;
     m.type = visualization_msgs::Marker::SPHERE;
     m.id = int(id);
-    m.pose.position = frontier.initial;
-    // scale frontier according to its cost (costier frontiers will be smaller)
+    m.pose.position = frontier.travel_point;
     double scale = std::min(std::abs(min_cost * 0.4 / frontier.cost), 0.5);
     m.scale.x = scale;
     m.scale.y = scale;
@@ -165,7 +195,6 @@ void Explore::visualizeFrontiers(
   }
   size_t current_markers_count = markers.size();
 
-  // delete previous markers, which are now unused
   m.action = visualization_msgs::Marker::DELETE;
   for (; id < last_markers_count_; ++id) {
     m.id = int(id);
@@ -178,9 +207,19 @@ void Explore::visualizeFrontiers(
 
 void Explore::makePlan()
 {
-  // find frontiers
+  const ros::Time now = ros::Time::now();
+  double suspend_until = 0.0;
+  if (ros::param::get(external_pause_param_, suspend_until) &&
+      suspend_until > 0.0 && now < ros::Time(suspend_until)) {
+    ROS_WARN_THROTTLE(
+        2.0,
+        "Exploration planning is temporarily paused by external recovery for "
+        "%.1fs",
+        (ros::Time(suspend_until) - now).toSec());
+    return;
+  }
+
   auto pose = costmap_client_.getRobotPose();
-  // get frontiers sorted according to cost
   auto frontiers = search_.searchFrom(pose.position);
   ROS_DEBUG("found %lu frontiers", frontiers.size());
   for (size_t i = 0; i < frontiers.size(); ++i) {
@@ -188,49 +227,94 @@ void Explore::makePlan()
   }
 
   if (frontiers.empty()) {
-    stop();
+    ROS_WARN_THROTTLE(5.0,
+                      "No frontier candidates found; keeping exploration alive "
+                      "and waiting for fallback motion or new map data.");
+    if (visualize_) {
+      visualizeFrontiers(frontiers);
+    }
     return;
   }
 
-  // publish frontiers as visualization markers
   if (visualize_) {
     visualizeFrontiers(frontiers);
   }
 
-  // find non blacklisted frontier
-  auto frontier =
-      std::find_if_not(frontiers.begin(), frontiers.end(),
-                       [this](const frontier_exploration::Frontier& f) {
-                         return goalOnBlacklist(f.centroid);
-                       });
+  const bool map_stalled = mapProgressStalled(now);
+
+  auto frontier = std::find_if(frontiers.begin(), frontiers.end(),
+                               [this](const frontier_exploration::Frontier& f) {
+                                 return !goalOnBlacklist(f.travel_point) &&
+                                        f.min_distance >= min_goal_distance_;
+                               });
+  bool forced_goal = false;
   if (frontier == frontiers.end()) {
-    stop();
+    ROS_WARN_THROTTLE(5.0,
+                      "All frontier candidates were filtered or blacklisted; "
+                      "clearing blacklist and reusing the best available target.");
+    frontier_blacklist_.clear();
+    frontier = std::find_if(frontiers.begin(), frontiers.end(),
+                            [this](const frontier_exploration::Frontier& f) {
+                              return f.min_distance >= min_goal_distance_;
+                            });
+    if (frontier == frontiers.end()) {
+      frontier = frontiers.begin();
+    }
+    forced_goal = true;
+  }
+  geometry_msgs::Point target_position = frontier->travel_point;
+
+  if (goal_active_ && !map_stalled) {
+    auto active_frontier = std::find_if(
+        frontiers.begin(), frontiers.end(),
+        [this](const frontier_exploration::Frontier& f) {
+          return !goalOnBlacklist(f.travel_point) &&
+                 f.min_distance >= min_goal_distance_ &&
+                 pointDistance(f.travel_point, prev_goal_) <=
+                     goal_aliasing_radius_;
+        });
+    if (active_frontier != frontiers.end()) {
+      frontier = active_frontier;
+      target_position = frontier->travel_point;
+      forced_goal = false;
+    }
+  }
+
+  if (map_stalled && goal_active_) {
+    frontier_blacklist_.push_back(prev_goal_);
+    goal_active_ = false;
+    move_base_client_.cancelAllGoals();
+    last_map_progress_ = now;
+    ROS_WARN("Map has not expanded for %.1fs; blacklisting the current target "
+             "and selecting a different frontier.",
+             map_progress_timeout_.toSec());
+    makePlan();
     return;
   }
-  geometry_msgs::Point target_position = frontier->centroid;
 
-  // time out if we are not making any progress
-  bool same_goal = prev_goal_ == target_position;
-  prev_goal_ = target_position;
+  bool same_goal =
+      goal_active_ && !forced_goal &&
+      pointDistance(prev_goal_, target_position) <= goal_aliasing_radius_;
+  if (!same_goal) {
+    prev_goal_ = target_position;
+  }
   if (!same_goal || prev_distance_ > frontier->min_distance) {
-    // we have different goal or we made some progress
     last_progress_ = ros::Time::now();
     prev_distance_ = frontier->min_distance;
   }
-  // black list if we've made no progress for a long time
   if (ros::Time::now() - last_progress_ > progress_timeout_) {
     frontier_blacklist_.push_back(target_position);
+    goal_active_ = false;
+    move_base_client_.cancelAllGoals();
     ROS_DEBUG("Adding current goal to black list");
     makePlan();
     return;
   }
 
-  // we don't need to do anything if we still pursuing the same goal
   if (same_goal) {
     return;
   }
 
-  // send goal to move_base if we have something new to pursue
   move_base_msgs::MoveBaseGoal goal;
   goal.target_pose.pose.position = target_position;
   goal.target_pose.pose.orientation.w = 1.;
@@ -242,20 +326,61 @@ void Explore::makePlan()
                 const move_base_msgs::MoveBaseResultConstPtr& result) {
         reachedGoal(status, result, target_position);
       });
+  goal_active_ = true;
+}
+
+unsigned int Explore::countUnknownCells()
+{
+  auto* costmap = costmap_client_.getCostmap();
+  std::lock_guard<costmap_2d::Costmap2D::mutex_t> lock(*(costmap->getMutex()));
+
+  const unsigned char* map = costmap->getCharMap();
+  const unsigned int size =
+      costmap->getSizeInCellsX() * costmap->getSizeInCellsY();
+
+  unsigned int unknown_count = 0;
+  for (unsigned int i = 0; i < size; ++i) {
+    if (map[i] == costmap_2d::NO_INFORMATION) {
+      ++unknown_count;
+    }
+  }
+  return unknown_count;
+}
+
+bool Explore::mapProgressStalled(const ros::Time& now)
+{
+  const unsigned int unknown_count = countUnknownCells();
+
+  if (!have_map_progress_baseline_) {
+    have_map_progress_baseline_ = true;
+    last_unknown_cells_ = unknown_count;
+    last_map_progress_ = now;
+    return false;
+  }
+
+  if (unknown_count + map_progress_min_delta_ < last_unknown_cells_) {
+    last_unknown_cells_ = unknown_count;
+    last_map_progress_ = now;
+    ROS_DEBUG("Map progress detected, unknown cells now %u", unknown_count);
+    return false;
+  }
+
+  if (unknown_count > last_unknown_cells_ + map_progress_min_delta_) {
+    last_unknown_cells_ = unknown_count;
+    last_map_progress_ = now;
+    return false;
+  }
+
+  return now - last_map_progress_ > map_progress_timeout_;
 }
 
 bool Explore::goalOnBlacklist(const geometry_msgs::Point& goal)
 {
-  constexpr static size_t tolerace = 5;
-  costmap_2d::Costmap2D* costmap2d = costmap_client_.getCostmap();
-
-  // check if a goal is on the blacklist for goals that we're pursuing
   for (auto& frontier_goal : frontier_blacklist_) {
     double x_diff = fabs(goal.x - frontier_goal.x);
     double y_diff = fabs(goal.y - frontier_goal.y);
 
-    if (x_diff < tolerace * costmap2d->getResolution() &&
-        y_diff < tolerace * costmap2d->getResolution())
+    if (x_diff < goal_blacklist_radius_ && y_diff < goal_blacklist_radius_)
       return true;
   }
   return false;
@@ -266,15 +391,12 @@ void Explore::reachedGoal(const actionlib::SimpleClientGoalState& status,
                           const geometry_msgs::Point& frontier_goal)
 {
   ROS_DEBUG("Reached goal with status: %s", status.toString().c_str());
+  goal_active_ = false;
   if (status == actionlib::SimpleClientGoalState::ABORTED) {
     frontier_blacklist_.push_back(frontier_goal);
     ROS_DEBUG("Adding current goal to black list");
   }
 
-  // find new goal immediatelly regardless of planning frequency.
-  // execute via timer to prevent dead lock in move_base_client (this is
-  // callback for sendGoal, which is called in makePlan). the timer must live
-  // until callback is executed.
   oneshot_ = relative_nh_.createTimer(
       ros::Duration(0, 0), [this](const ros::TimerEvent&) { makePlan(); },
       true);
@@ -287,6 +409,7 @@ void Explore::start()
 
 void Explore::stop()
 {
+  goal_active_ = false;
   move_base_client_.cancelAllGoals();
   exploring_timer_.stop();
   ROS_INFO("Exploration stopped.");

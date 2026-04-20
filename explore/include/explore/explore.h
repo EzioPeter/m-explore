@@ -53,11 +53,6 @@
 
 namespace explore
 {
-/**
- * @class Explore
- * @brief A class adhering to the robot_actions::Action interface that moves the
- * robot base to explore its environment.
- */
 class Explore
 {
 public:
@@ -68,14 +63,8 @@ public:
   void stop();
 
 private:
-  /**
-   * @brief  Make a global plan
-   */
   void makePlan();
 
-  /**
-   * @brief  Publish a frontiers as markers
-   */
   void visualizeFrontiers(
       const std::vector<frontier_exploration::Frontier>& frontiers);
 
@@ -84,6 +73,9 @@ private:
                    const geometry_msgs::Point& frontier_goal);
 
   bool goalOnBlacklist(const geometry_msgs::Point& goal);
+
+  unsigned int countUnknownCells();
+  bool mapProgressStalled(const ros::Time& now);
 
   ros::NodeHandle private_nh_;
   ros::NodeHandle relative_nh_;
@@ -101,13 +93,22 @@ private:
   geometry_msgs::Point prev_goal_;
   double prev_distance_;
   ros::Time last_progress_;
+  ros::Time last_map_progress_;
+  unsigned int last_unknown_cells_;
+  bool have_map_progress_baseline_;
   size_t last_markers_count_;
+  bool goal_active_;
 
-  // parameters
   double planner_frequency_;
   double potential_scale_, orientation_scale_, gain_scale_;
+  double goal_blacklist_radius_;
+  double goal_aliasing_radius_;
+  double min_goal_distance_;
   ros::Duration progress_timeout_;
+  ros::Duration map_progress_timeout_;
+  unsigned int map_progress_min_delta_;
   bool visualize_;
+  std::string external_pause_param_;
 };
 }
 
